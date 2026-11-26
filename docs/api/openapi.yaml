@@ -1,0 +1,1067 @@
+openapi: 3.0.3
+info:
+  title: SmartMenu API
+  version: 1.0.0
+  description: |
+    API cho hệ thống menu điện tử & gọi món thông minh. Frontend (thư mục `src/`) gọi đúng các endpoint dưới đây.
+    Hành vi tham chiếu (validation, mã lỗi, chuyển trạng thái) được cài đặt sẵn trong `src/mock/server.js`.
+
+    **Quy ước chung**
+    - Thành công: `{ "data": <payload> }`, danh sách phân trang: `{ "data": [...], "meta": { page, pageSize, total, totalPages } }`
+    - Lỗi: `{ "error": { "code": "VALIDATION_ERROR", "message": "...", "details": [{ "field": "phone", "message": "..." }] } }`
+    - Thời gian ISO-8601 (UTC hoặc có offset). Tiền: số nguyên VNĐ.
+    - Nhân viên: `Authorization: Bearer <accessToken>` (JWT, 15 phút) + refresh token (7 ngày).
+    - Khách: `X-Session-Token: <sessionToken>` nhận được khi quét QR và mở phiên.
+    - Rate limit: trả `429` kèm header `Retry-After` (giây). Gợi ý: login 5 lần/phút/username; gửi đơn 6 lần/phút/phiên; yêu cầu tại bàn 5 lần/phút/phiên; toàn cục 300 request/phút/token.
+  contact: { name: Nhóm đồ án SmartMenu }
+servers:
+  - url: http://localhost:8080/api/v1
+    description: Local
+tags:
+  - { name: Auth, description: Đăng nhập JWT }
+  - { name: Users, description: Quản lý nhân viên (ADMIN) }
+  - { name: Menu, description: Danh mục & món }
+  - { name: Tables, description: Bàn, mã QR, gộp/tách bàn }
+  - { name: Promotions, description: Mã giảm giá }
+  - { name: Public, description: API cho khách (X-Session-Token) }
+  - { name: Sessions, description: Phiên ăn tại bàn }
+  - { name: Orders, description: Đơn hàng, bếp, yêu cầu }
+  - { name: Payments, description: Thanh toán & hóa đơn }
+  - { name: Reports, description: Báo cáo, dự báo, khách hàng, đánh giá, nhật ký }
+
+security:
+  - bearerAuth: []
+
+paths:
+  # ========================= AUTH =========================
+  /auth/login:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Đăng nhập
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string, example: admin }
+                password: { type: string, example: Admin@123 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      accessToken: { type: string }
+                      refreshToken: { type: string }
+                      tokenType: { type: string, example: Bearer }
+                      expiresIn: { type: integer, example: 900 }
+                      user: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'ACCOUNT_DISABLED – tài khoản bị khóa', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { $ref: '#/components/responses/Validation' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Cấp access token mới
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, required: [refreshToken], properties: { refreshToken: { type: string } } }
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { type: object, properties: { data: { type: object, properties: { accessToken: { type: string }, refreshToken: { type: string }, expiresIn: { type: integer } } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Đăng xuất (thu hồi refresh token)
+      requestBody:
+        content: { application/json: { schema: { type: object, properties: { refreshToken: { type: string } } } } }
+      responses: { '200': { $ref: '#/components/responses/Success' } }
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Thông tin người dùng hiện tại
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/User' } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /auth/change-password:
+    post:
+      tags: [Auth]
+      summary: Đổi mật khẩu
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [currentPassword, newPassword], properties: { currentPassword: { type: string }, newPassword: { type: string, minLength: 8 } } } } }
+      responses: { '200': { $ref: '#/components/responses/Success' }, '422': { $ref: '#/components/responses/Validation' } }
+
+  # ========================= USERS =========================
+  /users:
+    get:
+      tags: [Users]
+      summary: Danh sách nhân viên (ADMIN)
+      parameters:
+        - { in: query, name: q, schema: { type: string } }
+        - { in: query, name: role, schema: { $ref: '#/components/schemas/Role' } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/User' } } } } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Users]
+      summary: Tạo nhân viên (ADMIN)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/UserInput'
+                - type: object
+                  required: [username, password]
+                  properties:
+                    username: { type: string, pattern: '^[a-z0-9_.]{3,30}$' }
+                    password: { type: string, minLength: 8, description: Gồm chữ và số }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/User' } } } } } }
+        '409': { description: USERNAME_TAKEN, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { $ref: '#/components/responses/Validation' }
+  /users/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      tags: [Users]
+      summary: Cập nhật nhân viên
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/UserInput' } } } }
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/User' } } } } } }, '409': { description: 'SELF_ROLE – không tự hạ quyền' } }
+    delete:
+      tags: [Users]
+      summary: Xóa nhân viên (không được xóa chính mình)
+      responses: { '200': { $ref: '#/components/responses/Success' }, '409': { description: SELF_DELETE } }
+  /users/{id}/status:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    patch:
+      tags: [Users]
+      summary: Khóa / mở khóa
+      requestBody: { content: { application/json: { schema: { type: object, properties: { active: { type: boolean } } } } } }
+      responses: { '200': { description: OK } }
+  /users/{id}/reset-password:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      tags: [Users]
+      summary: Đặt lại mật khẩu, trả về mật khẩu tạm
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: object, properties: { temporaryPassword: { type: string } } } } } } } } }
+
+  # ========================= MENU =========================
+  /categories:
+    get:
+      tags: [Menu]
+      summary: Danh sách danh mục (kèm itemCount), sắp theo sortOrder
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Category' } } } } } } } }
+    post:
+      tags: [Menu]
+      summary: Tạo danh mục (ADMIN)
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/CategoryInput' } } } }
+      responses: { '201': { description: Created }, '409': { description: DUPLICATE }, '422': { $ref: '#/components/responses/Validation' } }
+  /categories/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      tags: [Menu]
+      summary: Sửa danh mục
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/CategoryInput' } } } }
+      responses: { '200': { description: OK } }
+    delete:
+      tags: [Menu]
+      summary: Xóa danh mục (409 CATEGORY_IN_USE nếu còn món)
+      responses: { '200': { $ref: '#/components/responses/Success' }, '409': { description: CATEGORY_IN_USE } }
+  /menu-items:
+    get:
+      tags: [Menu]
+      summary: Danh sách món (nhân viên)
+      parameters:
+        - { in: query, name: categoryId, schema: { type: integer } }
+        - { in: query, name: q, schema: { type: string }, description: 'Tìm không dấu' }
+        - { in: query, name: available, schema: { type: boolean } }
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/MenuItem' } } } } } } } }
+    post:
+      tags: [Menu]
+      summary: Thêm món (ADMIN)
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/MenuItemInput' } } } }
+      responses: { '201': { description: Created }, '422': { $ref: '#/components/responses/Validation' } }
+  /menu-items/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      tags: [Menu]
+      summary: Chi tiết món
+      responses: { '200': { description: OK } }
+    put:
+      tags: [Menu]
+      summary: Sửa món – phát WS `menu_item.updated`
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/MenuItemInput' } } } }
+      responses: { '200': { description: OK } }
+    delete:
+      tags: [Menu]
+      summary: Xóa mềm (active=false) để giữ lịch sử đơn
+      responses: { '200': { $ref: '#/components/responses/Success' } }
+  /menu-items/{id}/availability:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    patch:
+      tags: [Menu]
+      summary: Báo hết / mở bán lại (ADMIN, KITCHEN) – phát WS `menu_item.updated` cho tất cả
+      requestBody: { content: { application/json: { schema: { type: object, required: [available], properties: { available: { type: boolean } } } } } }
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/MenuItem' } } } } } } }
+  /uploads/images:
+    post:
+      tags: [Menu]
+      summary: Tải ảnh món (PNG/JPG/WEBP ≤ 2MB)
+      requestBody:
+        content:
+          multipart/form-data:
+            schema: { type: object, properties: { file: { type: string, format: binary } } }
+      responses: { '201': { description: Created, content: { application/json: { schema: { type: object, properties: { data: { type: object, properties: { url: { type: string } } } } } } } } }
+
+  # ========================= TABLES =========================
+  /tables:
+    get:
+      tags: [Tables]
+      summary: Danh sách bàn kèm phiên đang mở (sơ đồ bàn)
+      parameters: [{ in: query, name: area, schema: { type: string } }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/TableWithSession' } } } } } } } }
+    post:
+      tags: [Tables]
+      summary: Thêm bàn (sinh qrToken ngẫu nhiên)
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/TableInput' } } } }
+      responses: { '201': { description: Created } }
+  /tables/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      tags: [Tables]
+      summary: Sửa bàn
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/TableInput' } } } }
+      responses: { '200': { description: OK } }
+    delete:
+      tags: [Tables]
+      summary: Xóa bàn (409 TABLE_IN_USE nếu đang có khách)
+      responses: { '200': { $ref: '#/components/responses/Success' } }
+  /tables/{id}/regenerate-qr:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      tags: [Tables]
+      summary: Tạo lại mã QR (mã cũ mất hiệu lực)
+      responses: { '201': { description: Created, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/Table' } } } } } } }
+  /tables/merge:
+    post:
+      tags: [Tables]
+      summary: Gộp bàn (bàn đích có khách) hoặc chuyển bàn (bàn đích trống)
+      requestBody: { content: { application/json: { schema: { type: object, required: [sourceTableId, targetTableId], properties: { sourceTableId: { type: integer }, targetTableId: { type: integer } } } } } }
+      responses: { '201': { description: Phiên sau khi gộp, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/Session' } } } } } }, '409': { description: NO_SESSION } }
+  /tables/split:
+    post:
+      tags: [Tables]
+      summary: Tách một số món sang bàn trống (tạo phiên mới)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sessionId, targetTableId, orderItemIds]
+              properties:
+                sessionId: { type: integer }
+                targetTableId: { type: integer }
+                orderItemIds: { type: array, items: { type: integer } }
+                guestCount: { type: integer }
+      responses: { '201': { description: '{ source: Session, target: Session }' }, '409': { description: TABLE_OCCUPIED } }
+
+  # ========================= PROMOTIONS =========================
+  /promotions:
+    get:
+      tags: [Promotions]
+      summary: Danh sách mã (ADMIN, CASHIER)
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Promotion' } } } } } } } }
+    post:
+      tags: [Promotions]
+      summary: Tạo mã
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/PromotionInput' } } } }
+      responses: { '201': { description: Created }, '422': { $ref: '#/components/responses/Validation' } }
+  /promotions/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      tags: [Promotions]
+      summary: Sửa mã
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/PromotionInput' } } } }
+      responses: { '200': { description: OK } }
+    delete:
+      tags: [Promotions]
+      summary: Xóa mã
+      responses: { '200': { $ref: '#/components/responses/Success' } }
+  /promotions/validate:
+    post:
+      tags: [Promotions]
+      summary: Kiểm tra mã với số tiền
+      requestBody: { content: { application/json: { schema: { type: object, properties: { code: { type: string }, amount: { type: integer } } } } } }
+      responses:
+        '201': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: object, properties: { promotion: { $ref: '#/components/schemas/Promotion' }, discount: { type: integer } } } } } } } }
+        '422': { description: PROMO_INVALID }
+
+  # ========================= PUBLIC (KHÁCH) =========================
+  /public/tables/{qrToken}:
+    get:
+      tags: [Public]
+      security: []
+      summary: Thông tin bàn từ mã QR
+      parameters: [{ in: path, name: qrToken, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: object, properties: { table: { $ref: '#/components/schemas/Table' }, hasActiveSession: { type: boolean }, restaurantName: { type: string } } } } } } } }
+        '404': { description: TABLE_NOT_FOUND }
+  /public/sessions:
+    post:
+      tags: [Public]
+      security: []
+      summary: Mở phiên ăn (hoặc tham gia phiên đang mở của bàn)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [qrToken, customerName, phone]
+              properties:
+                qrToken: { type: string }
+                customerName: { type: string, minLength: 2, maxLength: 100 }
+                phone: { type: string, pattern: '^(0|\+84)(3|5|7|8|9)\d{8}$' }
+                guestCount: { type: integer, minimum: 1, maximum: 50 }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { type: object, properties: { data: { type: object, properties: { sessionToken: { type: string }, session: { $ref: '#/components/schemas/Session' } } } } } } } }
+        '422': { $ref: '#/components/responses/Validation' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /public/sessions/current:
+    get:
+      tags: [Public]
+      security: [{ sessionToken: [] }]
+      summary: Phiên hiện tại (410 SESSION_CLOSED khi đã kết thúc; phiên bị gộp trả về phiên đích)
+      responses: { '200': { description: OK }, '401': { description: SESSION_INVALID }, '410': { description: SESSION_CLOSED } }
+  /public/menu:
+    get:
+      tags: [Public]
+      security: []
+      summary: Thực đơn (danh mục + món đang hoạt động, kèm soldLast30Days)
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: object, properties: { categories: { type: array, items: { $ref: '#/components/schemas/Category' } }, items: { type: array, items: { $ref: '#/components/schemas/MenuItem' } } } } } } } } } }
+  /public/recommendations/best-sellers:
+    get:
+      tags: [Public]
+      security: []
+      summary: Mục "Bán chạy" – top món theo số lượng 30 ngày
+      parameters: [{ in: query, name: limit, schema: { type: integer, default: 8, maximum: 20 } }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/MenuItem' } } } } } } } }
+  /public/recommendations/frequently-together:
+    get:
+      tags: [Public]
+      security: []
+      summary: Món hay được gọi cùng (luật kết hợp, confidence = P(B|A))
+      parameters:
+        - { in: query, name: itemIds, required: true, schema: { type: string }, example: '5,15' }
+        - { in: query, name: limit, schema: { type: integer, default: 6 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/MenuItem'
+                        - type: object
+                          properties: { confidence: { type: number, example: 0.42 }, coCount: { type: integer } }
+  /public/orders:
+    get:
+      tags: [Public]
+      security: [{ sessionToken: [] }]
+      summary: Lịch sử đơn trong phiên (mới nhất trước)
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Order' } } } } } } } }
+    post:
+      tags: [Public]
+      security: [{ sessionToken: [] }]
+      summary: Gửi đơn – trạng thái PENDING, phát WS `order.created`
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/OrderInput' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/Order' } } } } } }
+        '409': { description: 'ITEM_UNAVAILABLE – details[].field dạng items[i].menuItemId' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /public/orders/{id}/cancel:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      tags: [Public]
+      security: [{ sessionToken: [] }]
+      summary: Khách hủy đơn (chỉ khi PENDING)
+      responses: { '201': { description: OK }, '409': { description: ORDER_NOT_CANCELLABLE } }
+  /public/order-items/{id}/cancel:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      tags: [Public]
+      security: [{ sessionToken: [] }]
+      summary: Khách hủy 1 món (chỉ khi đơn PENDING)
+      responses: { '201': { description: OK }, '409': { description: ITEM_NOT_CANCELLABLE } }
+  /public/requests:
+    get:
+      tags: [Public]
+      security: [{ sessionToken: [] }]
+      summary: Yêu cầu của phiên
+      responses: { '200': { description: OK } }
+    post:
+      tags: [Public]
+      security: [{ sessionToken: [] }]
+      summary: Gọi nhân viên / yêu cầu thanh toán – phát WS `request.created`
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type]
+              properties:
+                type: { type: string, enum: [CALL_STAFF, PAYMENT] }
+                note: { type: string, maxLength: 200 }
+                paymentMethod: { $ref: '#/components/schemas/PaymentMethod' }
+      responses: { '201': { description: Created, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/ServiceRequest' } } } } } }, '409': { description: REQUEST_PENDING } }
+  /public/reviews:
+    post:
+      tags: [Public]
+      security: [{ sessionToken: [] }]
+      summary: Gửi đánh giá (cho phép cả khi phiên đã đóng, mỗi phiên 1 lần)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rating, foodRating, serviceRating]
+              properties:
+                rating: { type: integer, minimum: 1, maximum: 5 }
+                foodRating: { type: integer, minimum: 1, maximum: 5 }
+                serviceRating: { type: integer, minimum: 1, maximum: 5 }
+                comment: { type: string, maxLength: 500 }
+      responses: { '201': { description: Created }, '409': { description: ALREADY_REVIEWED } }
+
+  # ========================= SESSIONS =========================
+  /sessions:
+    get:
+      tags: [Sessions]
+      summary: Danh sách phiên (mặc định status=OPEN = ACTIVE|PAYMENT_REQUESTED)
+      parameters: [{ in: query, name: status, schema: { type: string, enum: [OPEN, ACTIVE, PAYMENT_REQUESTED, CLOSED] } }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Session' } } } } } } } }
+    post:
+      tags: [Sessions]
+      summary: Nhân viên mở bàn cho khách vãng lai
+      requestBody: { content: { application/json: { schema: { type: object, required: [tableId, customerName], properties: { tableId: { type: integer }, customerName: { type: string }, phone: { type: string }, guestCount: { type: integer } } } } } }
+      responses: { '201': { description: Created }, '409': { description: TABLE_OCCUPIED } }
+  /sessions/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      tags: [Sessions]
+      summary: Chi tiết phiên kèm orders[] và requests[]
+      responses: { '200': { description: OK } }
+  /sessions/{id}/bill:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      tags: [Payments]
+      summary: Tính tiền (xem trước mã giảm giá qua promoCode, không lưu)
+      parameters: [{ in: query, name: promoCode, schema: { type: string } }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/Bill' } } } } } } }
+  /sessions/{id}/close:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      tags: [Payments]
+      summary: Kết thúc phiên (yêu cầu remaining = 0) → bàn AVAILABLE, cập nhật thống kê khách, phát `session.updated`
+      responses: { '201': { description: OK }, '409': { description: UNPAID } }
+
+  # ========================= ORDERS =========================
+  /orders:
+    get:
+      tags: [Orders]
+      summary: Danh sách đơn
+      parameters:
+        - { in: query, name: status, schema: { type: string }, description: 'Có thể nhiều giá trị, phân tách dấu phẩy' }
+        - { in: query, name: sessionId, schema: { type: integer } }
+        - { in: query, name: today, schema: { type: boolean } }
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Order' } } } } } } } }
+    post:
+      tags: [Orders]
+      summary: Nhân viên gọi món hộ – tạo đơn CONFIRMED, món QUEUED
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/OrderInput'
+                - type: object
+                  required: [sessionId]
+                  properties: { sessionId: { type: integer } }
+      responses: { '201': { description: Created } }
+  /orders/{id}/confirm:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      tags: [Orders]
+      summary: Xác nhận đơn (PENDING → CONFIRMED, món → QUEUED), phát `order.updated`
+      responses: { '201': { description: OK }, '409': { description: INVALID_STATE } }
+  /orders/{id}/reject:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      tags: [Orders]
+      summary: Từ chối đơn (bắt buộc lý do)
+      requestBody: { content: { application/json: { schema: { type: object, required: [reason], properties: { reason: { type: string } } } } } }
+      responses: { '201': { description: OK } }
+  /order-items/{id}/cancel:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      tags: [Orders]
+      summary: Nhân viên hủy món (chỉ khi PENDING/QUEUED)
+      requestBody: { content: { application/json: { schema: { type: object, properties: { reason: { type: string } } } } } }
+      responses: { '201': { description: OK }, '409': { description: ITEM_NOT_CANCELLABLE } }
+  /order-items/{id}/status:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    patch:
+      tags: [Orders]
+      summary: Đổi trạng thái món, phát `order_item.updated`
+      description: |
+        Chuyển trạng thái hợp lệ theo vai trò:
+        - KITCHEN: QUEUED→COOKING, COOKING→READY|QUEUED, READY→COOKING
+        - WAITER: READY→SERVED
+        - ADMIN: tất cả các bước trên
+        Khi mọi món của đơn là SERVED/CANCELLED → đơn COMPLETED.
+      requestBody: { content: { application/json: { schema: { type: object, required: [status], properties: { status: { $ref: '#/components/schemas/ItemStatus' } } } } } }
+      responses: { '200': { description: OK }, '409': { description: INVALID_TRANSITION } }
+  /kitchen/items:
+    get:
+      tags: [Orders]
+      summary: Món cho màn hình bếp (của đơn CONFIRMED), sắp theo thời gian xác nhận
+      parameters: [{ in: query, name: status, schema: { type: string, default: 'QUEUED,COOKING,READY' } }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/KitchenItem' } } } } } } } }
+  /requests:
+    get:
+      tags: [Orders]
+      summary: Yêu cầu của khách
+      parameters: [{ in: query, name: status, schema: { type: string, enum: [PENDING, DONE] } }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/ServiceRequest' } } } } } } } }
+  /requests/{id}/resolve:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      tags: [Orders]
+      summary: Đánh dấu đã xử lý, phát `request.resolved`
+      responses: { '201': { description: OK } }
+
+  # ========================= PAYMENTS =========================
+  /payments:
+    get:
+      tags: [Payments]
+      summary: Hóa đơn đã thanh toán theo khoảng ngày
+      parameters:
+        - { in: query, name: from, schema: { type: string, format: date } }
+        - { in: query, name: to, schema: { type: string, format: date } }
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Payment' } } } } } } } }
+    post:
+      tags: [Payments]
+      summary: Tạo giao dịch thu (hỗ trợ tách bill bằng amount). Trả về thông tin VietQR.
+      description: Gửi promoCode ở giao dịch đầu tiên để chốt mã giảm giá cho phiên ('' để bỏ mã). Các giao dịch PENDING cũ của phiên bị VOID.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sessionId, method]
+              properties:
+                sessionId: { type: integer }
+                method: { $ref: '#/components/schemas/PaymentMethod' }
+                amount: { type: integer, description: 'Mặc định = remaining' }
+                promoCode: { type: string }
+                splitLabel: { type: string, example: 'Người 1/3' }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/Payment' } } } } } }
+        '409': { description: PENDING_ORDERS | EMPTY_BILL }
+        '422': { description: PROMO_INVALID | VALIDATION_ERROR }
+  /payments/{id}/confirm:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      tags: [Payments]
+      summary: Xác nhận đã nhận tiền (thủ công hoặc từ webhook ngân hàng), phát `payment.completed`
+      responses: { '201': { description: '{ payment: Payment, bill: Bill }' } }
+  /payments/{id}/refund:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      tags: [Payments]
+      summary: Hủy hóa đơn đã thu / hoàn tiền (ADMIN, CASHIER)
+      description: 'PAID → REFUNDED, trừ khỏi doanh thu, trừ totalSpent của khách nếu phiên đã đóng; đơn mang về chưa giao bị hủy. Ghi nhật ký PAYMENT.'
+      requestBody: { content: { application/json: { schema: { type: object, required: [reason], properties: { reason: { type: string, minLength: 3, maxLength: 200 }, refundMethod: { $ref: '#/components/schemas/PaymentMethod' } } } } } }
+      responses: { '201': { description: Payment đã REFUNDED }, '409': { description: INVALID_STATE }, '422': { $ref: '#/components/responses/Validation' } }
+  /takeaway-orders:
+    get:
+      tags: [Payments]
+      summary: Đơn mang về theo ngày (kèm các đơn chưa đóng)
+      parameters: [{ in: query, name: date, schema: { type: string, format: date } }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Takeaway' } } } } } } } }
+    post:
+      tags: [Payments]
+      summary: Tạo đơn mang về tại quầy (ADMIN, CASHIER) – đơn AWAITING_PAYMENT, chưa xuống bếp
+      description: Sau đó gọi POST /payments với sessionId trả về. Khi thu đủ (POST /payments/{id}/confirm) đơn chuyển CONFIRMED, món QUEUED, phát order.updated cho bếp. Mang về không tính phí phục vụ.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/OrderInput'
+                - type: object
+                  properties:
+                    customerName: { type: string, maxLength: 100, description: 'Mặc định "Khách mang về"' }
+                    phone: { type: string }
+                    promoCode: { type: string }
+      responses: { '201': { description: 'Takeaway + bill', content: { application/json: { schema: { type: object, properties: { data: { allOf: [{ $ref: '#/components/schemas/Takeaway' }, { type: object, properties: { bill: { $ref: '#/components/schemas/Bill' } } }] } } } } } }, '422': { description: VALIDATION_ERROR | PROMO_INVALID } }
+  /takeaway-orders/{id}/deliver:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      tags: [Payments]
+      summary: Giao món mang về cho khách (mọi món READY) → món SERVED, đóng phiên
+      responses: { '201': { description: OK }, '409': { description: NOT_READY } }
+  /takeaway-orders/{id}/cancel:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      tags: [Payments]
+      summary: Hủy đơn mang về chưa thu tiền (đã thu thì dùng /payments/{id}/refund)
+      requestBody: { content: { application/json: { schema: { type: object, properties: { reason: { type: string } } } } } }
+      responses: { '201': { description: OK }, '409': { description: PAID_ORDER | SESSION_CLOSED } }
+  /settings:
+    get:
+      tags: [Payments]
+      summary: Cài đặt tài khoản nhận tiền + thông tin in hóa đơn (mọi nhân viên đọc)
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { $ref: '#/components/schemas/Settings' } } } } } } }
+    put:
+      tags: [Payments]
+      summary: Cập nhật cài đặt (ADMIN)
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/Settings' } } } }
+      responses: { '200': { description: OK }, '422': { $ref: '#/components/responses/Validation' } }
+  /invoices/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      tags: [Payments]
+      summary: Dữ liệu in hóa đơn (payment + thông tin nhà hàng)
+      responses: { '200': { description: OK } }
+
+  # ========================= REPORTS =========================
+  /reports/summary:
+    get:
+      tags: [Reports]
+      summary: Chỉ số tổng quan + % thay đổi so với kỳ trước cùng độ dài
+      parameters: [{ $ref: '#/components/parameters/From' }, { $ref: '#/components/parameters/To' }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      revenue: { type: integer }
+                      bills: { type: integer }
+                      guests: { type: integer }
+                      avgBill: { type: integer }
+                      avgRating: { type: number, nullable: true }
+                      activeTables: { type: integer }
+                      change: { type: object, properties: { revenue: { type: number, nullable: true }, bills: { type: number, nullable: true }, guests: { type: number, nullable: true } } }
+  /reports/revenue:
+    get:
+      tags: [Reports]
+      summary: Doanh thu theo ngày (đủ mọi ngày trong khoảng, ngày không có = 0)
+      parameters: [{ $ref: '#/components/parameters/From' }, { $ref: '#/components/parameters/To' }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/DailyRevenue' } } } } } } } }
+  /reports/top-items:
+    get:
+      tags: [Reports]
+      summary: Món bán chạy
+      parameters: [{ $ref: '#/components/parameters/From' }, { $ref: '#/components/parameters/To' }, { in: query, name: limit, schema: { type: integer, default: 10 } }]
+      responses: { '200': { description: 'OK – [{ menuItemId, name, quantity, revenue }]' } }
+  /reports/peak-hours:
+    get:
+      tags: [Reports]
+      summary: Giờ cao điểm
+      parameters: [{ $ref: '#/components/parameters/From' }, { $ref: '#/components/parameters/To' }]
+      responses: { '200': { description: 'OK – { hours: [{hour, sessions, guests}] (9–23h), heatmap: [{dow 0=CN, hours: int[24]}] }' } }
+  /reports/forecast:
+    get:
+      tags: [Reports]
+      summary: Dự báo doanh thu & lượt khách
+      description: Gợi ý thuật toán – hồi quy tuyến tính trên 42 ngày gần nhất × hệ số mùa vụ theo thứ, khoảng tin cậy 80% (±1.28σ phần dư). Có thể thay bằng Holt-Winters/Prophet ở backend.
+      parameters: [{ in: query, name: days, schema: { type: integer, default: 7, maximum: 30 } }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      method: { type: string }
+                      history: { type: array, items: { $ref: '#/components/schemas/DailyRevenue' } }
+                      revenue: { type: array, items: { type: object, properties: { date: { type: string, format: date }, revenue: { type: integer }, low: { type: integer }, high: { type: integer } } } }
+                      guests: { type: array, items: { type: object, properties: { date: { type: string, format: date }, guests: { type: integer }, low: { type: integer }, high: { type: integer } } } }
+  /customers:
+    get:
+      tags: [Reports]
+      summary: Danh sách khách hàng (phân trang)
+      parameters:
+        - { in: query, name: q, schema: { type: string } }
+        - { in: query, name: sort, schema: { type: string, enum: [lastVisitAt, totalSpent, visitCount] } }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/PageSize' }
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Customer' } }, meta: { $ref: '#/components/schemas/Meta' } } } } } } }
+  /customers/{id}/orders:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      tags: [Reports]
+      summary: Lịch sử đặt món của khách
+      responses: { '200': { description: 'OK – { customer, sessions: [Session & { items: OrderItem[] }] }' } }
+  /reviews:
+    get:
+      tags: [Reports]
+      summary: Danh sách đánh giá (phân trang)
+      parameters: [{ in: query, name: rating, schema: { type: integer } }, { in: query, name: q, schema: { type: string } }, { $ref: '#/components/parameters/Page' }, { $ref: '#/components/parameters/PageSize' }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Review' } }, meta: { $ref: '#/components/schemas/Meta' } } } } } } }
+  /reviews/stats:
+    get:
+      tags: [Reports]
+      summary: Thống kê đánh giá
+      responses: { '200': { description: 'OK – { total, avgRating, avgFood, avgService, distribution: [{star,count}], trend: [{week, avg, count}] }' } }
+  /activity-logs:
+    get:
+      tags: [Reports]
+      summary: Nhật ký hoạt động
+      parameters: [{ in: query, name: q, schema: { type: string } }, { in: query, name: action, schema: { type: string, enum: [LOGIN, LOGOUT, CREATE, UPDATE, DELETE, PAYMENT] } }, { $ref: '#/components/parameters/From' }, { $ref: '#/components/parameters/To' }, { $ref: '#/components/parameters/Page' }, { $ref: '#/components/parameters/PageSize' }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/ActivityLog' } }, meta: { $ref: '#/components/schemas/Meta' } } } } } } }
+
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT, description: 'Payload JWT: { sub, username, role, name, iat, exp }' }
+    sessionToken: { type: apiKey, in: header, name: X-Session-Token }
+  parameters:
+    Id: { in: path, name: id, required: true, schema: { type: integer } }
+    From: { in: query, name: from, required: true, schema: { type: string, format: date }, example: '2026-11-01' }
+    To: { in: query, name: to, required: true, schema: { type: string, format: date }, example: '2026-11-24' }
+    Page: { in: query, name: page, schema: { type: integer, default: 1 } }
+    PageSize: { in: query, name: pageSize, schema: { type: integer, default: 20, maximum: 100 } }
+  responses:
+    Success: { description: OK, content: { application/json: { schema: { type: object, properties: { data: { type: object, properties: { success: { type: boolean } } } } } } } }
+    Unauthorized: { description: UNAUTHORIZED / INVALID_CREDENTIALS, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Forbidden: { description: FORBIDDEN – sai vai trò, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Validation: { description: VALIDATION_ERROR, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    RateLimited:
+      description: RATE_LIMITED
+      headers: { Retry-After: { schema: { type: integer }, description: Số giây cần chờ } }
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string, example: VALIDATION_ERROR }
+            message: { type: string, example: Dữ liệu nhập chưa hợp lệ. }
+            details: { type: array, items: { type: object, properties: { field: { type: string, example: phone }, message: { type: string } } } }
+    Meta: { type: object, properties: { page: { type: integer }, pageSize: { type: integer }, total: { type: integer }, totalPages: { type: integer } } }
+    Role: { type: string, enum: [ADMIN, WAITER, KITCHEN, CASHIER] }
+    User:
+      type: object
+      properties:
+        id: { type: integer }
+        username: { type: string }
+        fullName: { type: string }
+        phone: { type: string }
+        email: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+        active: { type: boolean }
+        lastLoginAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+    UserInput:
+      type: object
+      required: [fullName, role]
+      properties: { fullName: { type: string }, phone: { type: string }, email: { type: string }, role: { $ref: '#/components/schemas/Role' } }
+    Category:
+      type: object
+      properties: { id: { type: integer }, name: { type: string }, description: { type: string }, sortOrder: { type: integer }, active: { type: boolean }, itemCount: { type: integer } }
+    CategoryInput:
+      type: object
+      required: [name]
+      properties: { name: { type: string, maxLength: 100 }, description: { type: string }, sortOrder: { type: integer }, active: { type: boolean } }
+    MenuItem:
+      type: object
+      properties:
+        id: { type: integer }
+        categoryId: { type: integer }
+        name: { type: string }
+        description: { type: string }
+        price: { type: integer, example: 75000 }
+        imageUrl: { type: string }
+        tags: { type: array, items: { type: string, enum: [signature, spicy, healthy] } }
+        ingredients: { type: array, maxItems: 20, items: { type: string, maxLength: 50 }, example: [Tôm sú, Thịt ba chỉ, Bánh tráng], description: Thành phần chính hiển thị cho khách }
+        prepMinutes: { type: integer }
+        available: { type: boolean }
+        active: { type: boolean }
+        soldLast30Days: { type: integer }
+    MenuItemInput:
+      type: object
+      required: [name, categoryId, price]
+      properties:
+        name: { type: string, maxLength: 150 }
+        categoryId: { type: integer }
+        price: { type: integer, minimum: 1000, description: Bội số 500 }
+        description: { type: string, maxLength: 500 }
+        imageUrl: { type: string }
+        tags: { type: array, items: { type: string } }
+        ingredients: { type: array, maxItems: 20, items: { type: string, minLength: 1, maxLength: 50 } }
+        prepMinutes: { type: integer }
+        available: { type: boolean }
+    Table:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string, example: B01 }
+        area: { type: string, example: Tầng 1 }
+        seats: { type: integer }
+        qrToken: { type: string }
+        status: { type: string, enum: [AVAILABLE, OCCUPIED, PAYMENT_REQUESTED, RESERVED] }
+    TableInput:
+      type: object
+      required: [name, area, seats]
+      properties: { name: { type: string }, area: { type: string }, seats: { type: integer, minimum: 1, maximum: 30 } }
+    TableWithSession:
+      allOf:
+        - $ref: '#/components/schemas/Table'
+        - type: object
+          properties:
+            session: { allOf: [{ $ref: '#/components/schemas/Session' }], nullable: true }
+            mergedInto: { type: string, nullable: true, description: 'Tên bàn chính nếu bàn này đã được gộp' }
+            pendingRequests: { type: integer }
+    Session:
+      type: object
+      properties:
+        id: { type: integer }
+        tableId: { type: integer }
+        tableName: { type: string }
+        mergedTableIds: { type: array, items: { type: integer } }
+        mergedTableNames: { type: array, items: { type: string } }
+        customerId: { type: integer, nullable: true }
+        customerName: { type: string }
+        phone: { type: string }
+        guestCount: { type: integer }
+        status: { type: string, enum: [ACTIVE, PAYMENT_REQUESTED, CLOSED] }
+        openedAt: { type: string, format: date-time }
+        closedAt: { type: string, format: date-time, nullable: true }
+        orderCount: { type: integer }
+        pendingOrders: { type: integer }
+        total: { type: integer, description: Tạm tính các món chưa hủy }
+        table: { type: object, properties: { id: { type: integer }, name: { type: string }, area: { type: string } } }
+    ItemStatus: { type: string, enum: [PENDING, QUEUED, COOKING, READY, SERVED, CANCELLED] }
+    OrderItem:
+      type: object
+      properties:
+        id: { type: integer }
+        menuItemId: { type: integer }
+        name: { type: string }
+        price: { type: integer }
+        quantity: { type: integer }
+        note: { type: string }
+        status: { $ref: '#/components/schemas/ItemStatus' }
+        cancelReason: { type: string }
+        updatedAt: { type: string, format: date-time }
+    Order:
+      type: object
+      properties:
+        id: { type: integer }
+        code: { type: string, example: DH000123 }
+        sessionId: { type: integer }
+        tableId: { type: integer }
+        tableName: { type: string }
+        customerName: { type: string }
+        createdBy: { type: integer, nullable: true }
+        status: { type: string, enum: [AWAITING_PAYMENT, PENDING, CONFIRMED, REJECTED, CANCELLED, COMPLETED] }
+        orderType: { type: string, enum: [DINE_IN, TAKEAWAY] }
+        pickupCode: { type: string, nullable: true }
+        note: { type: string }
+        rejectReason: { type: string }
+        total: { type: integer }
+        createdAt: { type: string, format: date-time }
+        items: { type: array, items: { $ref: '#/components/schemas/OrderItem' } }
+    OrderInput:
+      type: object
+      required: [items]
+      properties:
+        note: { type: string, maxLength: 300 }
+        items:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: object
+            required: [menuItemId, quantity]
+            properties: { menuItemId: { type: integer }, quantity: { type: integer, minimum: 1, maximum: 50 }, note: { type: string, maxLength: 200 } }
+    KitchenItem:
+      allOf:
+        - $ref: '#/components/schemas/OrderItem'
+        - type: object
+          properties: { orderId: { type: integer }, orderCode: { type: string }, orderNote: { type: string }, tableName: { type: string }, sessionId: { type: integer }, orderedAt: { type: string, format: date-time } }
+    ServiceRequest:
+      type: object
+      properties:
+        id: { type: integer }
+        sessionId: { type: integer }
+        tableId: { type: integer }
+        tableName: { type: string }
+        type: { type: string, enum: [CALL_STAFF, PAYMENT] }
+        note: { type: string }
+        paymentMethod: { $ref: '#/components/schemas/PaymentMethod' }
+        status: { type: string, enum: [PENDING, DONE] }
+        createdAt: { type: string, format: date-time }
+        resolvedAt: { type: string, format: date-time, nullable: true }
+    Promotion:
+      type: object
+      properties:
+        id: { type: integer }
+        code: { type: string }
+        name: { type: string }
+        type: { type: string, enum: [PERCENT, FIXED] }
+        value: { type: integer }
+        maxDiscount: { type: integer, nullable: true }
+        minOrder: { type: integer }
+        startAt: { type: string, format: date-time }
+        endAt: { type: string, format: date-time }
+        usageLimit: { type: integer, nullable: true }
+        usedCount: { type: integer }
+        active: { type: boolean }
+    PromotionInput:
+      type: object
+      required: [code, name, type, value, startAt, endAt]
+      properties:
+        code: { type: string, pattern: '^[A-Z0-9_-]{3,30}$' }
+        name: { type: string }
+        type: { type: string, enum: [PERCENT, FIXED] }
+        value: { type: integer }
+        maxDiscount: { type: integer, nullable: true }
+        minOrder: { type: integer }
+        startAt: { type: string, format: date-time }
+        endAt: { type: string, format: date-time }
+        usageLimit: { type: integer, nullable: true }
+        active: { type: boolean }
+    PaymentMethod: { type: string, enum: [CASH, VIETQR], description: 'Chỉ tiền mặt hoặc chuyển khoản qua mã VietQR (in trên phiếu thanh toán)' }
+    BillLine:
+      type: object
+      properties: { menuItemId: { type: integer }, name: { type: string }, price: { type: integer }, quantity: { type: integer }, amount: { type: integer }, itemIds: { type: array, items: { type: integer } } }
+    Bill:
+      type: object
+      description: 'total = subtotal - discount + serviceFee + vat; serviceFee = 5% × (subtotal - discount); vat = 8% × (subtotal - discount + serviceFee)'
+      properties:
+        sessionId: { type: integer }
+        tableName: { type: string }
+        customerName: { type: string }
+        phone: { type: string }
+        guestCount: { type: integer }
+        openedAt: { type: string, format: date-time }
+        items: { type: array, items: { $ref: '#/components/schemas/BillLine' } }
+        subtotal: { type: integer }
+        promoCode: { type: string, nullable: true }
+        promoError: { type: string, nullable: true }
+        discount: { type: integer }
+        serviceRate: { type: number, example: 0.05 }
+        serviceFee: { type: integer }
+        vatRate: { type: number, example: 0.08 }
+        vat: { type: integer }
+        total: { type: integer }
+        paid: { type: integer }
+        remaining: { type: integer }
+        pendingOrders: { type: integer }
+        payments: { type: array, items: { $ref: '#/components/schemas/Payment' } }
+    Payment:
+      type: object
+      properties:
+        id: { type: integer }
+        code: { type: string, example: HD000123 }
+        sessionId: { type: integer }
+        tableName: { type: string }
+        customerName: { type: string }
+        items: { type: array, items: { type: object, properties: { name: { type: string }, price: { type: integer }, quantity: { type: integer } } } }
+        subtotal: { type: integer }
+        discount: { type: integer }
+        promoCode: { type: string, nullable: true }
+        serviceFee: { type: integer }
+        vat: { type: integer }
+        total: { type: integer }
+        amount: { type: integer }
+        method: { $ref: '#/components/schemas/PaymentMethod' }
+        status: { type: string, enum: [PENDING, PAID, VOID, REFUNDED] }
+        orderType: { type: string, enum: [DINE_IN, TAKEAWAY] }
+        pickupCode: { type: string, nullable: true, example: MV001 }
+        refundReason: { type: string, nullable: true }
+        refundMethod: { allOf: [{ $ref: '#/components/schemas/PaymentMethod' }], nullable: true }
+        refundedAt: { type: string, format: date-time, nullable: true }
+        splitLabel: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        paidAt: { type: string, format: date-time, nullable: true }
+        vietqr:
+          type: object
+          description: 'Frontend tự sinh mã EMVCo từ bankId/accountNo/amount/addInfo; nếu backend trả payload thì ưu tiên payload'
+          properties:
+            bankId: { type: string, example: '970436', description: Mã BIN ngân hàng (NAPAS) }
+            accountNo: { type: string }
+            accountName: { type: string }
+            amount: { type: integer }
+            addInfo: { type: string, example: SMARTMENU HD000123 }
+            payload: { type: string, description: Chuỗi EMVCo (tùy chọn) }
+    Takeaway:
+      allOf:
+        - $ref: '#/components/schemas/Session'
+        - type: object
+          properties:
+            pickupCode: { type: string, example: MV001 }
+            stage: { type: string, enum: [AWAITING_PAYMENT, PREPARING, READY, DELIVERED, CANCELLED] }
+            order: { $ref: '#/components/schemas/Order' }
+            readyCount: { type: integer }
+            itemCount: { type: integer }
+            paid: { type: integer }
+            remaining: { type: integer }
+            cancelReason: { type: string, nullable: true }
+    Settings:
+      type: object
+      required: [bankId, accountNo, accountName, restaurantName]
+      properties:
+        bankId: { type: string, example: '970436', description: Mã BIN NAPAS }
+        bankName: { type: string, readOnly: true }
+        accountNo: { type: string, pattern: '^\d{6,19}$' }
+        accountName: { type: string, pattern: '^[A-Z ]{3,50}$', description: In hoa không dấu (server tự chuẩn hóa) }
+        restaurantName: { type: string }
+        address: { type: string }
+        phone: { type: string }
+        updatedAt: { type: string, format: date-time, readOnly: true }
+        updatedBy: { type: string, readOnly: true }
+    DailyRevenue:
+      type: object
+      properties: { date: { type: string, format: date }, revenue: { type: integer }, orders: { type: integer, description: Số hóa đơn (phiên đã đóng) }, guests: { type: integer } }
+    Customer:
+      type: object
+      properties: { id: { type: integer }, fullName: { type: string }, phone: { type: string }, visitCount: { type: integer }, totalSpent: { type: integer }, lastVisitAt: { type: string, format: date-time } }
+    Review:
+      type: object
+      properties: { id: { type: integer }, sessionId: { type: integer }, customerName: { type: string }, tableName: { type: string }, rating: { type: integer }, foodRating: { type: integer }, serviceRating: { type: integer }, comment: { type: string }, createdAt: { type: string, format: date-time } }
+    ActivityLog:
+      type: object
+      properties: { id: { type: integer }, userId: { type: integer, nullable: true }, username: { type: string }, action: { type: string }, entity: { type: string }, entityId: { type: integer, nullable: true }, detail: { type: string }, ip: { type: string }, createdAt: { type: string, format: date-time } }
